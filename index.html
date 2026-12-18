@@ -66,6 +66,17 @@
       pointer-events: none;
     }
 
+    /* 單線路段上的車次代號牌 */
+    .route-badge-marker {
+      display: inline-flex; align-items: center; justify-content: center;
+      padding: 1px 6px; border-radius: 6px;
+      color: #fff; font-size: 11px; font-weight: 800; line-height: 1.35;
+      border: 1.5px solid #fff;
+      box-shadow: 0 1px 4px rgba(0,0,0,0.35);
+      white-space: nowrap; cursor: pointer;
+      transform: translate(-50%, -50%);
+    }
+
     /* 底部資訊面板 */
     .sheet {
       position: fixed; left: 0; right: 0; bottom: 0; z-index: 1001;
@@ -120,7 +131,7 @@
   <div class="top-bar">
     <div class="status-row">
       <div class="pill" id="statusPill">縮放中...</div>
-      <div class="pill" id="legendPill">藍：直達｜橘：轉乘｜綠：單線</div>
+      <div class="pill" id="legendPill">黑線：重疊｜彩線：單線車次</div>
     </div>
     <div class="filter-scroll" id="categoryBar"></div>
   </div>
@@ -150,21 +161,17 @@
     const DEFAULT_ZOOM = 16;
     const STOP_BTN_MIN_ZOOM = 15;
     const STOP_LABEL_MIN_ZOOM = 16;
+    const ROUTE_BADGE_MIN_ZOOM = 14;
 
-    const CAT_COLORS = {
-      '幹線公車': '#2563eb',
-      '捷運接駁': '#e11d48',
-      '快線公車': '#7c3aed',
-      '一般市區': '#0284c7',
-      '公車式小黃': '#ca8a04',
-      '觀光文化': '#db2777',
-      '公路客運': '#059669',
-      '接駁專車': '#475569'
-    };
+    // 單線路線高對比配色（避開純黑與灰白）
+    const SINGLE_ROUTE_PALETTE = [
+      '#0284c7', '#7c3aed', '#db2777', '#0d9488',
+      '#e11d48', '#4f46e5', '#059669', '#c026d3',
+      '#0369a1', '#b45309', '#be185d', '#6d28d9'
+    ];
 
     const BUS_SVG = `<svg viewBox="0 0 24 24"><path d="M4 16c0 .88.39 1.67 1 2.22V20c0 .55.45 1 1 1h1c.55 0 1-.45 1-1v-1h8v1c0 .55.45 1 1 1h1c.55 0 1-.45 1-1v-1.78c.61-.55 1-1.34 1-2.22V6c0-3.5-3.58-4-8-4s-8 .5-8 4v10zm3.5 1c-.83 0-1.5-.67-1.5-1.5S6.67 14 7.5 14s1.5.67 1.5 1.5S8.33 17 7.5 17zm9 0c-.83 0-1.5-.67-1.5-1.5s.67-1.5 1.5-1.5 1.5.67 1.5 1.5-.67 1.5-1.5 1.5zm1.5-6H6V6h12v5z"/></svg>`;
 
-    // 初始化地圖（Canvas 渲染確保數千路段滑順）
     const map = L.map('map', {
       center: DEFAULT_CENTER,
       zoom: DEFAULT_ZOOM,
@@ -172,7 +179,6 @@
       preferCanvas: true
     });
 
-    // 自訂圖層順序：底線 < 橘線轉乘 < 藍線直達 < 綠線單線 < 白點站序
     ['baseNetPane', 'transferPane', 'directPane', 'singleRoutePane', 'dotsPane'].forEach((name, idx) => {
       map.createPane(name);
       map.getPane(name).style.zIndex = 410 + idx * 10;
@@ -187,11 +193,12 @@
     let useGoogle = true;
     googleLayer.addTo(map);
 
-    // 狀態變數
     let busData = null;
     let stationList = [];
     let segByRoute = new Map();
     let stopsByRoute = new Map();
+    let routeColorCache = new Map();
+    let singleRouteSegsCache = []; // 暫存目前符合篩選的單線路段供視窗繪製車次牌
 
     let activeCategory = '全部';
     let showBaseNet = true;
@@ -201,6 +208,7 @@
     let suppressMapClick = false;
 
     const baseNetGroup = L.layerGroup().addTo(map);
+    const singleRouteLabelGroup = L.layerGroup().addTo(map);
     const directGroup = L.layerGroup().addTo(map);
     const transferGroup = L.layerGroup().addTo(map);
     const singleRouteGroup = L.layerGroup().addTo(map);
@@ -213,6 +221,57 @@
       setTimeout(() => { suppressMapClick = false; }, 80);
     }
 
+    // 依路線名稱決定固定顯示顏色
+    function getRouteColor(rid) {
+      if (routeColorCache.has(rid)) return routeColorCache.get(rid);
+      const r = busData?.routes?.[rid];
+      const name = r ? r.name : rid;
+      let color;
+      if (name.startsWith('紅')) color = '#dc2626';
+      else if (name.startsWith('橘')) color = '#ea580c';
+      else if (name.startsWith('黃')) color = '#d97706';
+      else if (name.startsWith('綠')) color = '#16a34a';
+      else if (name.startsWith('藍')) color = '#2563eb';
+      else if (name.startsWith('棕')) color = '#92400e';
+      else {
+        let hash = 0;
+        for (let i = 0; i < name.length; i++) {
+          hash = ((hash << 5) - hash) + name.charCodeAt(i);
+          hash |= 0;
+        }
+        color = SINGLE_ROUTE_PALETTE[Math.abs(hash) % SINGLE_ROUTE_PALETTE.length];
+      }
+      routeColorCache.set(rid, color);
+      return color;
+    }
+
+    // 計算折線正中點（確保車次牌落在馬路上）
+    function getPolylineMidpoint(coords) {
+      if (!coords || coords.length === 0) return null;
+      if (coords.length === 1) return coords[0];
+      const dists = [0];
+      let total = 0;
+      for (let i = 1; i < coords.length; i++) {
+        const dLat = coords[i][0] - coords[i - 1][0];
+        const dLon = coords[i][1] - coords[i - 1][1];
+        total += Math.hypot(dLat, dLon);
+        dists.push(total);
+      }
+      if (total === 0) return coords[0];
+      const half = total / 2;
+      for (let i = 1; i < dists.length; i++) {
+        if (dists[i] >= half) {
+          const segLen = dists[i] - dists[i - 1] || 1;
+          const t = (half - dists[i - 1]) / segLen;
+          return [
+            coords[i - 1][0] + (coords[i][0] - coords[i - 1][0]) * t,
+            coords[i - 1][1] + (coords[i][1] - coords[i - 1][1]) * t
+          ];
+        }
+      }
+      return coords[Math.floor(coords.length / 2)];
+    }
+
     // 1. 載入 JSON 與建立索引
     async function init() {
       try {
@@ -220,10 +279,10 @@
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         busData = await resp.json();
 
-        // 建立 stationList 與 route->segments / route->stops 索引
         stationList = Object.entries(busData.stations).map(([id, s]) => ({ id, ...s }));
 
         for (const seg of busData.segments) {
+          seg._mid = getPolylineMidpoint(seg.coords);
           for (const rid of seg.routes) {
             if (!segByRoute.has(rid)) segByRoute.set(rid, []);
             segByRoute.get(rid).push(seg);
@@ -240,11 +299,12 @@
         buildCategoryBar();
         renderBaseNetwork();
         renderViewportStops();
+        renderSingleRouteLabels();
         document.getElementById('loading').style.display = 'none';
       } catch (err) {
         document.getElementById('loadingMsg').innerHTML =
           `找不到 <code>data/kaohsiung_bus_network.json</code>（${err.message}）。<br><br>` +
-          `請先執行 Python 腳本產出 JSON，並上傳到倉儲的 <code>data/</code> 資料夾。`;
+          `請確認 JSON 已上傳到倉儲的 <code>data/</code> 資料夾。`;
       }
     }
 
@@ -269,6 +329,7 @@
           btn.classList.add('active');
           renderBaseNetwork();
           renderViewportStops();
+          renderSingleRouteLabels();
           if (selectedStationId) selectStation(selectedStationId);
         };
         bar.appendChild(btn);
@@ -281,38 +342,130 @@
       return r && r.category === activeCategory;
     }
 
-    // 3. 繪製全區共線壓縮單線底網（依共線數決定粗細）
+    // 3. 繪製全區底網：單線顯示顏色，2條以上重疊顯示為一條黑線
     function renderBaseNetwork() {
       baseNetGroup.clearLayers();
+      singleRouteSegsCache = [];
       if (!busData || !showBaseNet) return;
 
       const dimmed = Boolean(selectedStationId || isolatedRouteId);
-      const filteredSegs = busData.segments.filter(seg =>
-        activeCategory === '全部' || seg.categories.includes(activeCategory)
-      );
+      const singleSegs = [];
+      const overlapSegs = [];
 
-      for (const seg of filteredSegs) {
-        const w = Math.min(2 + Math.log2(seg.weight + 1) * 1.3, 6.5);
-        const color = dimmed ? '#cbd5e1' : (seg.weight >= 6 ? '#64748b' : '#94a3b8');
-        const line = L.polyline(seg.coords, {
+      for (const seg of busData.segments) {
+        const visibleRoutes = seg.routes.filter(routeMatchesFilter);
+        if (visibleRoutes.length === 0) continue;
+        if (visibleRoutes.length === 1) {
+          singleSegs.push({ seg, rid: visibleRoutes[0] });
+        } else {
+          overlapSegs.push({ seg, count: visibleRoutes.length });
+        }
+      }
+
+      singleRouteSegsCache = singleSegs;
+
+      // 先畫單線彩色路段
+      for (const item of singleSegs) {
+        const color = getRouteColor(item.rid);
+        const line = L.polyline(item.seg.coords, {
           pane: 'baseNetPane',
-          color,
-          weight: dimmed ? Math.max(1.8, w * 0.65) : w,
-          opacity: dimmed ? 0.45 : 0.85,
+          color: dimmed ? '#cbd5e1' : color,
+          weight: dimmed ? 2 : 3.5,
+          opacity: dimmed ? 0.35 : 0.92,
           lineCap: 'round',
           lineJoin: 'round'
         });
-
         line.on('click', (e) => {
           guardClick();
           L.DomEvent.stopPropagation(e);
-          openSegmentSheet(seg);
+          openSegmentSheet(item.seg);
+        });
+        line.addTo(baseNetGroup);
+      }
+
+      // 再疊畫重疊路段（統一為一條純黑實線）
+      for (const item of overlapSegs) {
+        const w = Math.min(3.5 + Math.log2(item.count) * 0.9, 6);
+        const line = L.polyline(item.seg.coords, {
+          pane: 'baseNetPane',
+          color: dimmed ? '#94a3b8' : '#111827',
+          weight: dimmed ? 2.2 : w,
+          opacity: dimmed ? 0.3 : 1,
+          lineCap: 'round',
+          lineJoin: 'round'
+        });
+        line.on('click', (e) => {
+          guardClick();
+          L.DomEvent.stopPropagation(e);
+          openSegmentSheet(item.seg);
         });
         line.addTo(baseNetGroup);
       }
     }
 
-    // 4. 視窗範圍動態顯示公車站牌圖示按鈕（滑到哪亮到哪）
+    // 4. 在單線路段的道路上動態顯示車次代號牌（自動防重疊）
+    function renderSingleRouteLabels() {
+      singleRouteLabelGroup.clearLayers();
+      if (!busData || !showBaseNet) return;
+      if (selectedStationId || isolatedRouteId) return; // 查直達或單線高亮時隱藏底圖車次牌
+      if (map.getZoom() < ROUTE_BADGE_MIN_ZOOM) return;
+
+      const bounds = map.getBounds().pad(0.08);
+      const placedAll = [];          // 所有已放標籤的螢幕像素座標
+      const placedByRoute = new Map(); // 同路線已放標籤座標（避免同一條路密密麻麻）
+
+      for (const item of singleRouteSegsCache) {
+        const mid = item.seg._mid;
+        if (!mid || !bounds.contains(mid)) continue;
+
+        const pt = map.latLngToContainerPoint(mid);
+
+        // 防碰撞：與任何其他標籤距離至少 44px
+        let tooClose = false;
+        for (const p of placedAll) {
+          if (Math.hypot(pt.x - p.x, pt.y - p.y) < 44) {
+            tooClose = true;
+            break;
+          }
+        }
+        if (tooClose) continue;
+
+        // 同車次距離至少 115px 才重複標一次
+        const sameList = placedByRoute.get(item.rid) || [];
+        for (const p of sameList) {
+          if (Math.hypot(pt.x - p.x, pt.y - p.y) < 115) {
+            tooClose = true;
+            break;
+          }
+        }
+        if (tooClose) continue;
+
+        placedAll.push(pt);
+        sameList.push(pt);
+        placedByRoute.set(item.rid, sameList);
+
+        const r = busData.routes[item.rid];
+        if (!r) continue;
+        const color = getRouteColor(item.rid);
+
+        const icon = L.divIcon({
+          className: '',
+          html: `<div class="route-badge-marker" style="background:${color}">${r.name}</div>`,
+          iconSize: [0, 0],
+          iconAnchor: [0, 0]
+        });
+
+        const marker = L.marker(mid, { icon, zIndexOffset: -50 });
+        marker.on('click', (e) => {
+          guardClick();
+          L.DomEvent.stopPropagation(e);
+          inspectSingleRouteFromBadge(item.rid);
+        });
+        marker.addTo(singleRouteLabelGroup);
+      }
+    }
+
+    // 5. 視窗範圍動態顯示公車站牌圖示按鈕（滑到哪亮到哪）
     function renderViewportStops() {
       stopMarkersGroup.clearLayers();
       if (!busData) return;
@@ -364,18 +517,16 @@
       statusPill.textContent = `Z${z}｜畫面內 ${count} 站`;
     }
 
-    // 雙層不透明合併單線繪製工具（重疊自動融合為乾淨 1 條線）
+    // 雙層不透明合併單線繪製工具
     function drawMergedSegments(segSet, group, pane, outerColor, outerWeight, innerColor, innerWeight) {
       group.clearLayers();
       const arr = Array.from(segSet);
-      // 先全畫外框
       for (const seg of arr) {
         L.polyline(seg.coords, {
           pane, color: outerColor, weight: outerWeight, opacity: 1,
           lineCap: 'round', lineJoin: 'round', interactive: false
         }).addTo(group);
       }
-      // 再全蓋不透明內心
       for (const seg of arr) {
         L.polyline(seg.coords, {
           pane, color: innerColor, weight: innerWeight, opacity: 1,
@@ -384,7 +535,7 @@
       }
     }
 
-    // 5. 點擊公車站牌：展開直達合併藍線＋可點擊白色站點
+    // 6. 點擊公車站牌：展開直達合併藍線＋可點擊白色站點
     function selectStation(sid) {
       const st = busData.stations[sid];
       if (!st) return;
@@ -405,9 +556,9 @@
       });
 
       renderBaseNetwork();
+      renderSingleRouteLabels();
       drawMergedSegments(directSegs, directGroup, 'directPane', '#1557b0', 8, '#1a73e8', 5);
 
-      // 畫直達沿途白色圓點（點白點可看二次轉乘）
       whiteDotsGroup.clearLayers();
       directStops.forEach(stopId => {
         if (stopId === sid) return;
@@ -430,7 +581,7 @@
       openStationSheet(sid, validRoutes);
     }
 
-    // 6. 點擊藍線上的白色圓點：展開橘線二次轉乘路網
+    // 7. 點擊藍線上的白色圓點：展開橘線二次轉乘路網
     function expandTransferFrom(trSid, firstLegRouteSet) {
       const trSt = busData.stations[trSid];
       if (!trSt) return;
@@ -454,15 +605,62 @@
       renderSheet(title, sub, transferRoutes, trSt, `點下方路線號碼可單獨高亮確認行駛方向。`);
     }
 
-    // 7. 單獨高亮某一條公車路線（綠線）
+    // 8. 直接點擊單線車次代號牌：高亮整條路線
+    function inspectSingleRouteFromBadge(rid) {
+      const r = busData.routes[rid];
+      if (!r) return;
+      selectedStationId = null;
+      transferStationId = null;
+      directGroup.clearLayers();
+      transferGroup.clearLayers();
+      whiteDotsGroup.clearLayers();
+
+      isolatedRouteId = rid;
+      const segs = new Set(segByRoute.get(rid) || []);
+      const color = getRouteColor(rid);
+      drawMergedSegments(segs, singleRouteGroup, 'singleRoutePane', '#ffffff', 9, color, 5.5);
+
+      // 標出該路線沿途白點
+      (stopsByRoute.get(rid) || []).forEach(stopId => {
+        const dst = busData.stations[stopId];
+        if (!dst) return;
+        const dot = L.circleMarker([dst.lat, dst.lon], {
+          pane: 'dotsPane', radius: 4.5, fillColor: '#ffffff', color: color,
+          weight: 2, fillOpacity: 1
+        });
+        dot.bindTooltip(dst.name, { direction: 'top', offset: [0, -6] });
+        dot.on('click', (e) => {
+          guardClick();
+          L.DomEvent.stopPropagation(e);
+          selectStation(stopId);
+        });
+        dot.addTo(whiteDotsGroup);
+      });
+
+      renderBaseNetwork();
+      renderSingleRouteLabels();
+      renderViewportStops();
+
+      renderSheet(
+        `${r.name}（${r.category}）`,
+        r.headsign || '單獨顯示整條路線路徑',
+        [rid],
+        null,
+        '直接點路線上的任一白色圓點，可立即切換查看該站能轉乘的所有公車。'
+      );
+    }
+
+    // 9. 從面板單獨高亮某一條公車路線
     function highlightSingleRoute(rid) {
       isolatedRouteId = (isolatedRouteId === rid) ? null : rid;
       singleRouteGroup.clearLayers();
       if (isolatedRouteId) {
         const segs = new Set(segByRoute.get(isolatedRouteId) || []);
-        drawMergedSegments(segs, singleRouteGroup, 'singleRoutePane', '#065f46', 9, '#10b981', 5);
+        const color = getRouteColor(isolatedRouteId);
+        drawMergedSegments(segs, singleRouteGroup, 'singleRoutePane', '#ffffff', 9, color, 5.5);
       }
       renderBaseNetwork();
+      renderSingleRouteLabels();
       document.querySelectorAll('.route-tag').forEach(el => {
         el.classList.toggle('active', el.dataset.rid === isolatedRouteId);
       });
@@ -484,12 +682,13 @@
       const stA = busData.stations[seg.a];
       const stB = busData.stations[seg.b];
       const routes = seg.routes.filter(routeMatchesFilter);
+      const typeLabel = routes.length === 1 ? '單一路線路段' : `共線路段｜經過 ${routes.length} 條公車路線`;
       renderSheet(
         `${stA ? stA.name : seg.a} ↔ ${stB ? stB.name : seg.b}`,
-        `共線路段｜經過 ${routes.length} 條公車路線`,
+        typeLabel,
         routes,
         stA,
-        '點選任一路線號碼，可在地圖上用綠線單獨查看該車完整路徑與轉彎方向。'
+        '點選任一路線號碼，可在地圖上單獨高亮查看該車完整路徑與轉彎方向。'
       );
     }
 
@@ -508,7 +707,7 @@
         const btn = document.createElement('button');
         btn.className = 'route-tag' + (rid === isolatedRouteId ? ' active' : '');
         btn.dataset.rid = rid;
-        const dotColor = CAT_COLORS[r.category] || '#64748b';
+        const dotColor = getRouteColor(rid);
         btn.innerHTML = `<span class="cat-dot" style="background:${dotColor}"></span>${r.name}`;
         btn.title = `${r.category}｜${r.headsign}`;
         btn.onclick = () => highlightSingleRoute(rid);
@@ -550,10 +749,14 @@
       document.getElementById('sheet').classList.remove('open');
       renderBaseNetwork();
       renderViewportStops();
+      renderSingleRouteLabels();
     }
 
     // 地圖與按鈕事件
-    map.on('moveend zoomend', renderViewportStops);
+    map.on('moveend zoomend', () => {
+      renderViewportStops();
+      renderSingleRouteLabels();
+    });
     map.on('click', () => { if (!suppressMapClick) clearSelection(); });
     document.getElementById('btnCloseSheet').onclick = clearSelection;
 
@@ -561,6 +764,7 @@
       showBaseNet = !showBaseNet;
       e.currentTarget.classList.toggle('active', showBaseNet);
       renderBaseNetwork();
+      renderSingleRouteLabels();
     };
 
     document.getElementById('btnBaseMap').onclick = () => {
