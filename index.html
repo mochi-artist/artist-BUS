@@ -4,6 +4,15 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>公車路網與轉乘探索地圖（高雄）</title>
+  <!-- App 圖示與 PWA 桌面安裝設定 -->
+  <link rel="icon" type="image/jpeg" href="icons/mochi.jpg" />
+  <link rel="manifest" href="manifest.json" />
+  <meta name="theme-color" content="#1a73e8" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="公車路網" />
+  <link rel="apple-touch-icon" href="icons/icon-192.png" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
@@ -169,6 +178,7 @@
   </div>
 
   <div class="fab-group">
+    <button class="fab" id="btnInstallApp" title="安裝到手機桌面" style="display:none;background:#10b981;color:#fff;">載</button>
     <button class="fab active" id="btnNetToggle" title="開關全區公車底線">網</button>
     <button class="fab active" id="btnBadgeToggle" title="開關線上車次牌">號</button>
     <button class="fab" id="btnBaseMap" title="切換 Google / 淺色底圖">圖</button>
@@ -993,6 +1003,30 @@
     };
 
     init();
+    // PWA Service Worker 註冊與一鍵安裝邏輯
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('./sw.js').catch(err => console.log('SW 註冊失敗', err));
+      });
+    }
+
+    let deferredPrompt = null;
+    const btnInstall = document.getElementById('btnInstallApp');
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      deferredPrompt = e;
+      if (btnInstall) btnInstall.style.display = 'flex';
+    });
+
+    if (btnInstall) {
+      btnInstall.onclick = async () => {
+        if (!deferredPrompt) return;
+        deferredPrompt.prompt();
+        const { outcome } = await deferredPrompt.userChoice;
+        if (outcome === 'accepted') btnInstall.style.display = 'none';
+        deferredPrompt = null;
+      };
+    }
   </script>
 </body>
 </html>
